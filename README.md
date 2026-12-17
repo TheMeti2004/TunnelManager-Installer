@@ -1,38 +1,54 @@
 # Tunnel Manager Installer
 
-Install or upgrade Tunnel Manager on Linux amd64. The application is a
-private GitHub release. This repository contains the bootstrap only.
+Install and update Tunnel Manager on Linux (x86-64).
 
 ## Official install command
 
-Use Bash as root on a trusted machine. Check that Bash, curl, CA certificates,
-Python 3.9+ at /usr/bin/python3, iproute2, iputils-ping, procps, util-linux,
-coreutils, gzip, tar, diffutils, openssl and iptables or nftables are present.
-This script does not install OS packages.
+Run this command in Bash as root.
 
 ```bash
 (s=$(curl -fsSL https://raw.githubusercontent.com/TheMeti2004/TunnelManager-Installer/main/install.sh) && bash -c "$s")
 ```
 
-This command runs the latest installer from `main` only after curl succeeds.
-It trusts the current contents of `main`. The installer verifies the SHA-256
-of the private release package. The command itself does not verify the installer.
+When prompted, enter your GitHub token to access the private release.
+The installer hides your input and does not save the token.
 
-Installer SHA-256 for this revision (manual verification only)
-`2f8b0a32256c571b233147374ed0a230f2009877f531c6c0639e5868cb1e5758`
-
-Paste a fine-grained GitHub token at the hidden prompt. Grant only
-**Contents: Read-only** on **TheMeti2004/TunnelManager**. Enter cancels.
-Do not put credentials in a command, file, URL or chat. Use a private,
-unrecorded terminal. No GitHub login or saved token is required.
+Run `sudo tm` to open Tunnel Manager.
 
 ## Update
 
-For 1.0.0 run the same install command once. Starting with 1.0.1 use
-`sudo tm update` or **Update → GitHub**. Each operation prompts again.
-Use **Local file** to upgrade from a trusted offline package.
+```bash
+sudo tm update
+```
 
-Only the GitHub API receives the token. Release assets and their SHA-256
-checksums come from GitHub. This trusts the GitHub account. It provides
-no independent publisher signature. To pin a separate trusted archive hash,
-pass `--sha256 HASH` to the installer or updater.
+You can also choose **Update → GitHub** in the menu.
+For offline updates, choose **Update → Local file**.
+
+<details>
+<summary>Requirements and GitHub access</summary>
+
+Use a fine-grained token with **Contents: Read-only** access to
+`TheMeti2004/TunnelManager`. Enter it only at the hidden prompt.
+
+The installer requires Bash, curl, CA certificates, Python 3.9+ at
+`/usr/bin/python3`, iproute2, iputils-ping, procps, util-linux, coreutils,
+gzip, tar, diffutils, OpenSSL and either iptables or nftables.
+
+If your current version lacks the GitHub update option, run the install command once.
+
+</details>
+
+<details>
+<summary>Verify the download</summary>
+
+The command runs the latest installer from `main` after a successful download.
+It does not verify the script itself. The installer checks the release package
+against the SHA-256 checksum published on GitHub.
+
+**Installer SHA-256**
+
+```text
+2f8b0a32256c571b233147374ed0a230f2009877f531c6c0639e5868cb1e5758
+```
+
+</details>
