@@ -40,16 +40,34 @@ tm_check_system() {
   fi
 }
 
+tm_list_packages() {
+  local line='' package
+  for package in "$@"; do
+    if (( ${#line} + ${#package} > 34 )); then
+      printf '    %s\n' "$line" >&2
+      line=''
+    fi
+    line+=${line:+ }$package
+  done
+  printf '    %s\n' "$line" >&2
+}
+
 tm_confirm_packages() {
   local reply
-  printf '  Missing packages: %s\n' "$*" >&2
-  printf '  APT will refresh its package lists and resolve dependencies.\n' >&2
+  printf '  Missing packages\n' >&2
+  tm_list_packages "$@"
+  printf '\n  APT will refresh package lists\n  and include required dependencies.\n' >&2
   if ! { exec 3<>/dev/tty; } 2>/dev/null; then
-    printf '  Open an interactive terminal to approve installation.\n' >&2
+    printf '  Open an interactive terminal\n  to approve installation.\n' >&2
     return 2
   fi
   printf '  Install missing packages? [y/N] ' >&3
-  IFS= read -r reply <&3 || reply=''
+  if ! IFS= read -r reply <&3; then
+    reply=''
+    printf '\n' >&3
+  elif [[ ! -t 3 ]]; then
+    printf '\n' >&3
+  fi
   exec 3>&-
   case "$reply" in
     y|Y|[Yy][Ee][Ss]) return 0 ;;
@@ -68,6 +86,10 @@ tm_prepare_system() {
     printf '  Requires Linux x86-64 and Bash 4.4 or newer.\n' >&2
     return 1
   fi
+  if [[ -L /var/lib/tunnel-manager/rollback.journal || -s /var/lib/tunnel-manager/rollback.journal ]]; then
+    printf '  Recovery pending. Check tm status\n  and tm rollback before updating.\n' >&2
+    return 1
+  fi
   tm_check_system
   (( ${#missing[@]} )) || return 0
   if [[ -r /etc/os-release ]]; then
@@ -75,34 +97,60 @@ tm_prepare_system() {
     . /etc/os-release
   fi
   if [[ ( "$ID" != ubuntu && "$ID" != debian ) || ! -x /usr/bin/apt-get ]]; then
-    printf '  Install these packages manually: %s\n' "${missing[*]}" >&2
+    printf '  Install these packages manually\n' >&2
+    tm_list_packages "${missing[@]}"
     return 1
   fi
   tm_confirm_packages "${missing[@]}" || return $?
   if ! /usr/bin/apt-get -o APT::Update::Error-Mode=any update </dev/null; then
-    printf '  Could not refresh APT. Check repository access and retry.\n' >&2
+    printf '  Could not refresh APT.\n  Check repository access and retry.\n' >&2
     return 1
   fi
   if ! DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-remove --no-upgrade \
       --no-install-recommends "${missing[@]}" </dev/null; then
-    printf '  Package installation failed. Check APT and retry.\n' >&2
+    printf '  Package installation failed.\n  Check APT and retry.\n' >&2
     return 1
   fi
   hash -r
   tm_check_system
   if (( ${#missing[@]} )); then
-    printf '  Still missing or incompatible: %s. Check package versions (Python 3.9+).\n' "${missing[*]}" >&2
+    printf '  Still missing or incompatible\n' >&2
+    tm_list_packages "${missing[@]}"
+    printf '  Check package versions (Python 3.9+).\n' >&2
     return 1
   fi
 }
 
-case "${1:-}" in
-  -h|--help)
-    printf 'Usage: bash install.sh [--yes] [--sha256 HASH]\n'
-    printf 'Package installation always requires interactive approval.\n'
-    exit 0
-    ;;
-esac
+tm_validate_args() {
+  local pin='' value
+  while (( $# )); do
+    case "$1" in
+      -h|--help)
+        printf 'Usage: bash install.sh [--yes] [--sha256 HASH]\n'
+        printf 'Package installation always requires interactive approval.\n'
+        exit 0 ;;
+      --yes) ;;
+      --sha256|--sha256=*)
+        if [[ "$1" == --sha256 ]]; then
+          shift
+          value=${1:-}
+        else
+          value=${1#*=}
+        fi
+        if [[ -n "$pin" || ! "$value" =~ ^[a-fA-F0-9]{64}$ ]]; then
+          printf '  Provide one 64-digit SHA-256 hash.\n' >&2
+          return 2
+        fi
+        pin=$value ;;
+      *)
+        printf '  Unknown option. See --help.\n' >&2
+        return 2 ;;
+    esac
+    shift
+  done
+}
+
+tm_validate_args "$@"
 tm_prepare_system
 exec /usr/bin/python3 -I -B -S - "$@" <<'TM_RELEASE_PY'
 # SPDX-License-Identifier: MIT
@@ -177,11 +225,11 @@ def ask(prompt, secret=False):
         raise Failure('Open an interactive terminal to continue.') from None
     try:
         mode = termios.tcgetattr(fd)
-        if secret:
-            hidden = mode.copy()
-            hidden[3] &= ~(termios.ECHO | termios.ECHONL)
-            termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
         try:
+            if secret:
+                hidden = mode.copy()
+                hidden[3] &= ~(termios.ECHO | termios.ECHONL)
+                termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
             os.write(fd, ('  ' + prompt + ' ').encode())
             value = os.read(fd, 4096)
         finally:
@@ -189,6 +237,8 @@ def ask(prompt, secret=False):
                 termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
                 os.write(fd, b'\n')
         if not value.endswith(b'\n'):
+            if not secret:
+                os.write(fd, b'\n')
             raise SystemExit(2)
         answer = value.decode('utf-8', 'replace').strip()
         if answer.lower() in ('q', 'back') or (secret and not answer):
@@ -199,6 +249,9 @@ def ask(prompt, secret=False):
 
 
 def confirm(prompt):
+    if len(prompt) + 11 >= shutil.get_terminal_size((80, 24)).columns:
+        show(prompt)
+        prompt = 'Continue?'
     while True:
         answer = ask(prompt + ' [y/N]').lower()
         if answer in ('y', 'yes'):
@@ -223,12 +276,14 @@ def request(path, token, output, limit, binary=False, progress=False):
     """Only GitHub's API receives Authorization. Never print headers/URLs."""
     require(path == BASE + 'latest' or re.fullmatch(re.escape(BASE) + r'assets/[1-9][0-9]*', path),
             'Unexpected release endpoint.')
-    require(re.fullmatch(r'[A-Za-z0-9._-]{8,512}', token), 'Invalid token format.')
+    if not re.fullmatch(r'[A-Za-z0-9._-]{8,512}', token):
+        raise Unauthorized('Invalid token format.')
     deadline = time.monotonic() + (300 if progress else 70)
     for attempt in range(3):
         output.seek(0)
         output.truncate()
         dest, target = API, path
+        last = -1
         try:
             for hop in range(2):
                 headers = {'User-Agent': 'TunnelManager-Installer',
@@ -245,6 +300,7 @@ def request(path, token, output, limit, binary=False, progress=False):
                         dest, target = redirect(resp.getheader('Location', ''))
                         continue
                     if status == 401:
+                        require(dest == API, 'Download link rejected. Restart the installer.')
                         raise Unauthorized('Invalid or expired token.')
                     if status == 404:
                         raise Failure('Repository or release unavailable. Check access.')
@@ -257,8 +313,9 @@ def request(path, token, output, limit, binary=False, progress=False):
                     require(status == 200, 'Download failed (HTTP %d).' % status)
                     length = resp.getheader('Content-Length')
                     if length is not None:
-                        require(length.isdecimal() and 0 < int(length) <= limit, 'Unexpected file size.')
-                    total, last = 0, -1
+                        require(re.fullmatch(r'[0-9]{1,12}', length) and 0 < int(length) <= limit,
+                                'Unexpected file size.')
+                    total = 0
                     while True:
                         require(time.monotonic() < deadline, 'Download timed out.')
                         data = resp.read(min(limit - total + 1, 65536))
@@ -273,8 +330,6 @@ def request(path, token, output, limit, binary=False, progress=False):
                             last = percent
                     if (length is not None and total != int(length)) or (binary and total != limit):
                         raise Retry()
-                    if progress and last >= 0:
-                        print(flush=True)
                     return
         except ssl.SSLError:
             raise Failure('TLS validation or connection failed.') from None
@@ -283,7 +338,11 @@ def request(path, token, output, limit, binary=False, progress=False):
                 raise Failure('Cannot write the download. Check space and permissions.') from None
             if attempt == 2 or time.monotonic() >= deadline:
                 raise Failure('Incomplete download or connection failure.') from None
-            time.sleep(1 << attempt)
+        finally:
+            if last >= 0:
+                print(flush=True)
+        show('Retrying download (%d/3)...' % (attempt + 2))
+        time.sleep(1 << attempt)
     raise Failure('Download failed.')
 
 
@@ -296,7 +355,10 @@ def unique(pairs):
 
 
 def parse_json(raw):
-    result = json.loads(raw, object_pairs_hook=unique)
+    try:
+        result = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Failure('Invalid release metadata.') from None
     require(type(result) is dict, 'Invalid release metadata.')
     return result
 
@@ -318,13 +380,16 @@ def assets(info):
     semver(version)
     names = {filename(version): MAX_PACKAGE, 'SHA256SUMS': 4096, 'release.json': 16384}
     found = {}
+    require(isinstance(info.get('assets'), list), 'Missing release asset list.')
     for entry in info['assets']:
+        require(isinstance(entry, dict) and isinstance(entry.get('name'), str),
+                'Invalid release asset.')
         n = entry['name']
         if n not in names:
             continue
         require(n not in found and entry.get('state') == 'uploaded'
-                and type(entry['id']) is int and entry['id'] > 0
-                and type(entry['size']) is int and 0 < entry['size'] <= names[n],
+                and type(entry.get('id')) is int and entry['id'] > 0
+                and type(entry.get('size')) is int and 0 < entry['size'] <= names[n],
                 'Invalid or duplicate release asset.')
         found[n] = entry
     require(found.keys() == names.keys(), 'Release files missing for Linux amd64.')
@@ -346,6 +411,7 @@ def fetch(entry, token, out, progress=False):
 
 def download(directory, token, current, yes, public, pin):
     raw = io.BytesIO()
+    show('Checking GitHub release...')
     request(BASE + 'latest', token, raw, 2 * 1024 * 1024)
     version, entries = assets(parse_json(raw.getvalue()))
     show('Installed       ' + (current or 'None'))
@@ -360,6 +426,7 @@ def download(directory, token, current, yes, public, pin):
     elif not yes:
         confirm('Update?' if current else 'Install?')
     name = filename(version)
+    show('Checking release files...')
     small = {}
     for n in ('SHA256SUMS', 'release.json'):
         buf = io.BytesIO()
@@ -375,11 +442,18 @@ def download(directory, token, current, yes, public, pin):
     require(not pin or pin.lower() == digest, 'Trusted checksum mismatch.')
     require(shutil.disk_usage(directory).free >= 4 * entries[name]['size'] + 32 * 1024 * 1024,
             'Insufficient space for download.')
-    with (directory / name).open('x+b') as out:
-        actual = fetch(entries[name], token, out, True)
-    require(actual == digest, 'Release checksum mismatch.')
+    # A rejected credential can be retried in the same private directory.
+    # Only clean up files actually created by this attempt.
+    package = directory / name
+    out = package.open('x+b')
+    try:
+        with out:
+            actual = fetch(entries[name], token, out, True)
+        require(actual == digest, 'Release checksum mismatch.')
+    except BaseException:
+        package.unlink(missing_ok=True)
+        raise
     (directory / 'verified').write_text(version + ' ' + digest, encoding='ascii')
-    show('Verification    OK')
 
 
 def interrupt(signum, frame):
@@ -401,6 +475,8 @@ def retrieve(directory, current, yes, public, pin):
                     break
                 except Unauthorized as e:
                     show(str(e))
+                    if attempt < 2:
+                        show('Attempts left   %d' % (2 - attempt))
                 finally:
                     token = None
         except (KeyboardInterrupt, SystemExit) as e:
@@ -420,8 +496,10 @@ def retrieve(directory, current, yes, public, pin):
             os.waitpid(pid, 0)
         raise
     code = os.waitstatus_to_exitcode(status)
+    if code == 130 or code < 0:
+        raise KeyboardInterrupt
     if code:
-        raise SystemExit(code if code > 0 else 130)
+        raise SystemExit(code)
 
 
 def inspect_package(package, version, digest, tree=None):
@@ -474,8 +552,18 @@ def inspect_package(package, version, digest, tree=None):
             'Package files do not match the manifest.')
 
 
-def run(cmd, env=SAFE_ENV, capture=False):
-    result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE if capture else None, check=False)
+def run(cmd, env=SAFE_ENV, capture=False, compact=False):
+    result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE if capture or compact else None,
+                            stderr=subprocess.STDOUT if compact else None, check=False)
+    if compact:
+        # The inner offline installer and tm update both print a success banner.
+        # Report one result after checking the installed version. Keep diagnostics.
+        for line in result.stdout.decode(errors='replace').splitlines():
+            if not result.returncode and (re.match(r'^\S+Z INFO ', line) or line.startswith((
+                    'Installed Tunnel Manager into ', 'Open the menu with: ',
+                    'No firewall rules, tunnels, or routes were changed.'))):
+                continue
+            show(line)
     if result.returncode:
         raise Failure('Operation failed. Check the messages above.')
     return result.stdout.decode().strip() if capture else ''
@@ -499,16 +587,31 @@ def check_location(path, directory=False):
             'Unexpected file or linked install path.')
 
 
+def check_install_paths(prefix):
+    lib = prefix / 'lib/tunnel-manager'
+    # bin/tunnel-manager would otherwise prefer a source checkout's lib/load.sh.
+    require(not (prefix / 'lib/load.sh').is_file(), 'Conflicting library: ' + str(prefix / 'lib/load.sh'))
+    for path in (prefix, prefix / 'bin', prefix / 'lib', prefix / 'share', lib,
+                 prefix / 'share/tunnel-manager'):
+        check_location(path, True)
+        if path.exists():
+            info = path.stat()
+            require(info.st_uid == 0 and not info.st_mode & 0o022,
+                    'Unsafe install directory: ' + str(path))
+
+
 def get_current(prefix):
     lib = prefix / 'lib/tunnel-manager'
     tm = prefix / 'bin/tm'
-    for name in (prefix, lib, prefix / 'share/tunnel-manager'):
-        check_location(name, True)
+    check_install_paths(prefix)
     targets = [tm, prefix / 'bin/tunnel-manager', lib / 'common.sh', lib / 'load.sh']
     for path in targets:
         check_location(path)
     if not any(p.exists() for p in targets):
         return None
+    for path in lib.glob('*.sh'):
+        check_location(path)
+        targets.append(path)
     require(all(p.is_file() for p in targets) and os.access(tm, os.X_OK)
             and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022 for p in targets),
             'Incomplete or untrusted installation. Check saved files before retrying.')
@@ -540,23 +643,33 @@ def clean_partial(prefix, pending):
     pending.unlink()
 
 
-def install_first(tree, version, prefix, pending):
+def check_empty_destinations(prefix):
     for path in install_targets(prefix):
         require(not path.exists() and path.resolve() == path and not path.is_symlink(),
-                'Install destination already in use. Existing files kept.')
+                'Destination in use: ' + str(path) + '. Existing files kept.')
+
+
+def install_first(tree, version, prefix, pending):
+    check_empty_destinations(prefix)
     with pending.open('xb') as out:
         out.write(b'initial-install-v1\n')
         out.flush()
         os.fsync(out.fileno())
     try:
-        run(['/bin/bash', str(tree / 'install.sh'), '--prefix', str(prefix), '--skip-packages'])
+        show('Installing Tunnel Manager...')
+        cmd = ['/bin/bash', str(tree / 'install.sh'), '--prefix', str(prefix), '--skip-packages']
+        if not Path('/run/systemd/system').is_dir():
+            cmd.append('--skip-systemd')
+            show('No active systemd. Skipping boot service.')
+        run(cmd, compact=True)
         require(get_current(prefix) == version, 'Installed version check failed.')
         pending.unlink()
     except BaseException:
         show('Installation failed. Moving new files aside.')
         clean_partial(prefix, pending)
         raise
-    show('Installed successfully. Run: tm')
+    show('Installed       ' + version)
+    show('Run tm to open the menu.')
 
 
 def perform(prefix, public, yes, pin):
@@ -565,11 +678,30 @@ def perform(prefix, public, yes, pin):
     journal = STATE / 'rollback.journal'
     require(not journal.is_symlink() and not (journal.exists() and journal.stat().st_size),
             'Recovery pending. Check tm status and tm rollback before updating.')
+    recovering = False
     if pending.exists():
         require(public and prefix == Path('/usr/local'), 'Restart the public installer to recover.')
-        confirm('Move interrupted installation aside and retry?')
-        clean_partial(prefix, pending)
-    current = get_current(prefix)
+        require(pending.read_bytes() == b'initial-install-v1\n', 'Unrecognized installation record.')
+        check_install_paths(prefix)
+        lib = prefix / 'lib/tunnel-manager'
+        for path in install_targets(prefix):
+            check_location(path, path in (lib, prefix / 'share/tunnel-manager'))
+        if all(p.is_file() for p in (prefix / 'bin/tm', prefix / 'bin/tunnel-manager',
+                                     lib / 'common.sh', lib / 'load.sh', lib / 'uninstall.sh')):
+            # A crash after copying the files might leave only the marker.
+            # A working installation must never be treated as disposable.
+            current = get_current(prefix)
+            show('Found installation ' + current + '.')
+            confirm('Keep it and clear the recovery flag?')
+            pending.unlink()
+        else:
+            confirm('Save incomplete files and retry installation?')
+            partial = {p: p.lstat() for p in install_targets(prefix) if p.exists()}
+            recovering, current = True, None
+    else:
+        current = get_current(prefix)
+        if public and current is None:
+            check_empty_destinations(prefix)
     require(public or current, 'No existing installation found.')
     if public:
         ensure_prerequisites()
@@ -582,7 +714,17 @@ def perform(prefix, public, yes, pin):
         semver(version)
         package = directory / filename(version)
         tree = directory / 'src'
-        inspect_package(package, version, digest, None if current else tree)
+        show('Verifying package...')
+        try:
+            inspect_package(package, version, digest, None if current else tree)
+        except (tarfile.TarError, EOFError, ValueError):
+            raise Failure('Invalid release archive or file list.') from None
+        show('Verification    OK')
+        if recovering:
+            check_install_paths(prefix)
+            require(partial == {p: p.lstat() for p in install_targets(prefix) if p.exists()},
+                    'Installation files changed. Check saved files before retrying.')
+            clean_partial(prefix, pending)
         require(get_current(prefix) == current, 'Installed version changed. Try again.')
         if current:
             # The 1.0.0 local update path also validates this digest after copying.
@@ -590,17 +732,20 @@ def perform(prefix, public, yes, pin):
             conf = Path('/etc/tunnel-manager')
             if (conf / 'host.conf').exists() or any(conf.glob('*/*.conf')):
                 name = 'pre-update-%s-%s.tar.gz' % (current, directory.name[11:])
+                show('Backing up settings...')
                 run([tm, 'backup', 'create', '--output', str(STATE / 'backups' / name), '--yes'])
             env = dict(SAFE_ENV, TM_UPDATE_ARCHIVE=str(package), TM_EXPECTED_VERSION=current)
-            run([tm, 'update', '--sha256', digest, '--yes'], env)
+            show('Reinstalling...' if current == version else 'Updating...')
+            run([tm, 'update', '--sha256', digest, '--yes'], env, compact=True)
             require(get_current(prefix) == version, 'Installed version check failed.')
-            show('Updated to ' + version)
+            show(('Reinstalled     ' if current == version else 'Updated to      ') + version)
         else:
             install_first(tree, version, prefix, pending)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Tunnel Manager GitHub release installer')
+    parser = argparse.ArgumentParser(description='Tunnel Manager GitHub release installer',
+                                     allow_abbrev=False)
     parser.add_argument('--update', metavar='PREFIX')
     parser.add_argument('--yes', action='store_true')
     parser.add_argument('--sha256', default='')
@@ -643,6 +788,10 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         show('Interrupted. Check installation status before retrying.')
         sys.exit(130)
+    except SystemExit as error:
+        if error.code == 2:
+            show('Cancelled.')
+        raise
     except Failure as error:
         show(str(error))
         sys.exit(1)

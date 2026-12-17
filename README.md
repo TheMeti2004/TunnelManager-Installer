@@ -24,12 +24,16 @@ You may see a second prompt for the remaining prerequisites.
 (
   set -e
   (( EUID == 0 )) || { echo 'Run as root.'; exit 1; }
+  [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) || { echo 'Requires Linux x86-64 and Bash 4.4+.'; exit 1; }
+  [[ ! -s /var/lib/tunnel-manager/rollback.journal && ! -L /var/lib/tunnel-manager/rollback.journal ]] || { echo 'Recovery pending. Check tm status.'; exit 1; }
   need=()
-  command -v curl >/dev/null || need+=(curl)
+  type -P curl >/dev/null || need+=(curl)
   [[ -s /etc/ssl/certs/ca-certificates.crt ]] || need+=(ca-certificates)
   if (( ${#need[@]} )); then
-    read -r -p "Install ${need[*]} with APT? [y/N] " ok </dev/tty
-    [[ $ok =~ ^([Yy]|[Yy][Ee][Ss])$ ]] || exit 2
+    [[ -r /etc/os-release ]] && . /etc/os-release
+    [[ ${ID:-} == ubuntu || ${ID:-} == debian ]] && [[ -x /usr/bin/apt-get ]] || { echo 'Requires Ubuntu or Debian with APT.'; exit 1; }
+    read -r -p "Install ${need[*]} with APT? [y/N] " ok </dev/tty || { echo 'Interactive terminal required.'; exit 2; }
+    [[ $ok =~ ^([Yy]|[Yy][Ee][Ss])$ ]] || { echo 'Cancelled.'; exit 2; }
     apt-get -o APT::Update::Error-Mode=any update
     apt-get install -y --no-remove --no-upgrade --no-install-recommends "${need[@]}"
   fi
@@ -40,10 +44,12 @@ You may see a second prompt for the remaining prerequisites.
 
 </details>
 
-When prompted, enter your GitHub token to access the private release.
-The installer hides your input and does not save the token.
+Enter your GitHub token at the hidden prompt. The installer does not save it.
+Check the version, then type `y` to install. Press Enter to cancel.
+Packages already installed by APT will remain installed.
 
-Run `sudo tm` to open Tunnel Manager.
+Run `tm` as root or `sudo tm` to open the menu. Running the command again
+offers an update or asks before reinstalling the same version.
 
 ## Update
 
@@ -57,12 +63,12 @@ For offline updates, choose **Update → Local file**.
 <details>
 <summary>Requirements and GitHub access</summary>
 
-Use a fine-grained token with **Contents: Read-only** access to
-`TheMeti2004/TunnelManager`. Enter it only at the hidden prompt.
+Use an interactive terminal and a fine-grained token with **Contents: Read-only**
+access to `TheMeti2004/TunnelManager`. Enter it only at the hidden prompt.
+If the release is unavailable, check that the account and token both have access.
 
 The short command needs Bash 4.4+, curl and CA certificates. The installer
-checks for Python 3.9+ at
-`/usr/bin/python3`, iproute2, iputils-ping, procps, util-linux, coreutils,
+checks for Python 3.9+ at `/usr/bin/python3`, iproute2, iputils-ping, procps, util-linux, coreutils,
 gzip, tar, diffutils, sed, grep, awk, OpenSSL and either iptables or nftables.
 The release comes from GitHub. APT uses your configured OS repositories.
 Package approval is separate from `--yes`.
@@ -81,7 +87,7 @@ against the SHA-256 checksum published on GitHub.
 **Installer SHA-256**
 
 ```text
-d3c1d54c7710ca81c84364d3871bd26d99f36cd574c3eab68f4d60fd92446d8e
+8d29a1a8db67764c196b40e3cf2a3989091562b6d273802029a7f852e63d313f
 ```
 
 </details>
