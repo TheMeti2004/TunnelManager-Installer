@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Tunnel Manager installer. Generated from the private release client.
+set +x
+set -euo pipefail
+if [[ ! -x /usr/bin/python3 ]]; then
+  echo 'Install Python 3.9+ or use the local offline archive.' >&2
+  exit 1
+fi
+exec /usr/bin/python3 -I -B -S - "$@" <<'TM_RELEASE_PY'
+# SPDX-License-Identifier: MIT
+"""Shared GitHub release client. Also embedded verbatim in the public installer."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import io
+import json
+import os
+import platform
+import re
+import resource
+import shutil
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import textwrap
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REPO = 'TheMeti2004/TunnelManager'
+API = 'api.github.com'
+BASE = '/repos/' + REPO + '/releases/'
+CDN = {'release-assets.githubusercontent.com', 'objects.githubusercontent.com',
+       'github-releases.githubusercontent.com'}
+VERSION = r'(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})'
+MAX_PACKAGE = 128 * 1024 * 1024
+MAX_CONTENT = 384 * 1024 * 1024
+SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'LC_ALL': 'C', 'HOME': '/root'}
+UNIT = Path('/etc/systemd/system/tunnel-manager-apply.service')
+STATE = Path('/var/lib/tunnel-manager')
+
+
+class Failure(Exception):
+    pass
+
+
+class Unauthorized(Failure):
+    pass
+
+
+class Retry(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def show(message):
+    columns = max(30, min(88, shutil.get_terminal_size((80, 24)).columns) - 4)
+    for line in textwrap.wrap(message, width=columns, replace_whitespace=False) or ['']:
+        print('  ' + line, flush=True)
+
+
+def ask(prompt, secret=False):
+    # Never fall back to visible stdin. A shell here-document may be on fd 0.
+    try:
+        fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        raise Failure('Open an interactive terminal to continue.') from None
+    try:
+        mode = termios.tcgetattr(fd)
+        if secret:
+            hidden = mode.copy()
+            hidden[3] &= ~(termios.ECHO | termios.ECHONL)
+            termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+        try:
+            os.write(fd, ('  ' + prompt + ' ').encode())
+            value = os.read(fd, 4096)
+        finally:
+            if secret:
+                termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
+                os.write(fd, b'\n')
+        if not value.endswith(b'\n'):
+            raise SystemExit(2)
+        answer = value.decode('utf-8', 'replace').strip()
+        if answer.lower() in ('q', 'back') or (secret and not answer):
+            raise SystemExit(2)
+        return answer
+    finally:
+        os.close(fd)
+
+
+def confirm(prompt):
+    while True:
+        answer = ask(prompt + ' [y/N]').lower()
+        if answer in ('y', 'yes'):
+            return
+        if answer in ('', 'n', 'no'):
+            raise SystemExit(2)
+        show('Enter y or n.')
+
+
+def redirect(location):
+    try:
+        u = urlsplit(location)
+        if (u.scheme == 'https' and u.netloc in CDN and u.path.startswith('/')
+                and not u.fragment and not re.search(r'[\x00-\x20\\\x7f]', location)):
+            return u.netloc, u.path + ('?' + u.query if u.query else '')
+    except ValueError:
+        pass
+    raise Failure('Untrusted download redirect.')
+
+
+def request(path, token, output, limit, binary=False, progress=False):
+    """Only GitHub's API receives Authorization. Never print headers/URLs."""
+    require(path == BASE + 'latest' or re.fullmatch(re.escape(BASE) + r'assets/[1-9][0-9]*', path),
+            'Unexpected release endpoint.')
+    require(re.fullmatch(r'[A-Za-z0-9._-]{8,512}', token), 'Invalid token format.')
+    deadline = time.monotonic() + (300 if progress else 70)
+    for attempt in range(3):
+        output.seek(0)
+        output.truncate()
+        dest, target = API, path
+        try:
+            for hop in range(2):
+                headers = {'User-Agent': 'TunnelManager-Installer',
+                           'Accept': 'application/octet-stream' if binary else 'application/vnd.github+json'}
+                if dest == API:
+                    headers['Authorization'] = 'Bearer ' + token
+                with contextlib.closing(http.client.HTTPSConnection(dest, timeout=20,
+                                      context=ssl.create_default_context())) as conn:
+                    conn.request('GET', target, headers=headers)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    if status in (301, 302, 303, 307, 308):
+                        require(binary and not hop, 'Unexpected redirect.')
+                        dest, target = redirect(resp.getheader('Location', ''))
+                        continue
+                    if status == 401:
+                        raise Unauthorized('Invalid or expired token.')
+                    if status == 404:
+                        raise Failure('Repository or release unavailable. Check access.')
+                    if status == 429 or (status == 403 and (resp.getheader('Retry-After')
+                                                          or resp.getheader('X-RateLimit-Remaining') == '0')):
+                        raise Failure('GitHub rate limit reached. Try again later.')
+                    require(status != 403, 'Access denied. Check repository permissions.')
+                    if status in (408, 500, 502, 503, 504) and not resp.getheader('Retry-After'):
+                        raise Retry()
+                    require(status == 200, 'Download failed (HTTP %d).' % status)
+                    length = resp.getheader('Content-Length')
+                    if length is not None:
+                        require(length.isdecimal() and 0 < int(length) <= limit, 'Unexpected file size.')
+                    total, last = 0, -1
+                    while True:
+                        require(time.monotonic() < deadline, 'Download timed out.')
+                        data = resp.read(min(limit - total + 1, 65536))
+                        if not data:
+                            break
+                        total += len(data)
+                        require(total <= limit, 'Download exceeds size limit.')
+                        output.write(data)
+                        percent = 100 * total // limit
+                        if progress and sys.stdout.isatty() and percent != last:
+                            print('\r  Downloading      %3d%%' % percent, end='', flush=True)
+                            last = percent
+                    if (length is not None and total != int(length)) or (binary and total != limit):
+                        raise Retry()
+                    if progress and last >= 0:
+                        print(flush=True)
+                    return
+        except ssl.SSLError:
+            raise Failure('TLS validation or connection failed.') from None
+        except (Retry, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in (13, 28, 30, 122):
+                raise Failure('Cannot write the download. Check space and permissions.') from None
+            if attempt == 2 or time.monotonic() >= deadline:
+                raise Failure('Incomplete download or connection failure.') from None
+            time.sleep(1 << attempt)
+    raise Failure('Download failed.')
+
+
+def unique(pairs):
+    data = {}
+    for k, v in pairs:
+        require(k not in data, 'Duplicate release field.')
+        data[k] = v
+    return data
+
+
+def parse_json(raw):
+    result = json.loads(raw, object_pairs_hook=unique)
+    require(type(result) is dict, 'Invalid release metadata.')
+    return result
+
+
+def semver(v):
+    require(isinstance(v, str) and re.fullmatch(VERSION, v), 'Unsupported release version.')
+    return tuple(map(int, v.split('.')))
+
+
+def filename(version):
+    return 'tunnel-manager-%s-linux-amd64-offline.tar.gz' % version
+
+
+def assets(info):
+    tag = info.get('tag_name')
+    require(isinstance(tag, str) and tag.startswith('v') and info.get('draft') is False
+            and info.get('prerelease') is False, 'No stable release available.')
+    version = tag[1:]
+    semver(version)
+    names = {filename(version): MAX_PACKAGE, 'SHA256SUMS': 4096, 'release.json': 16384}
+    found = {}
+    for entry in info['assets']:
+        n = entry['name']
+        if n not in names:
+            continue
+        require(n not in found and entry.get('state') == 'uploaded'
+                and type(entry['id']) is int and entry['id'] > 0
+                and type(entry['size']) is int and 0 < entry['size'] <= names[n],
+                'Invalid or duplicate release asset.')
+        found[n] = entry
+    require(found.keys() == names.keys(), 'Release files missing for Linux amd64.')
+    return version, found
+
+
+def fetch(entry, token, out, progress=False):
+    request(BASE + 'assets/' + str(entry['id']), token, out, entry['size'], True, progress)
+    require(out.tell() == entry['size'], 'Incomplete download.')
+    out.seek(0)
+    h = hashlib.sha256()
+    for chunk in iter(lambda: out.read(65536), b''):
+        h.update(chunk)
+    digest = h.hexdigest()
+    if entry.get('digest') is not None:
+        require('sha256:' + digest == entry['digest'], 'GitHub asset checksum mismatch.')
+    return digest
+
+
+def download(directory, token, current, yes, public, pin):
+    raw = io.BytesIO()
+    request(BASE + 'latest', token, raw, 2 * 1024 * 1024)
+    version, entries = assets(parse_json(raw.getvalue()))
+    show('Installed       ' + (current or 'None'))
+    show('Available       ' + version)
+    if current and semver(current) > semver(version):
+        raise Failure('Installed version is newer. Downgrade blocked.')
+    if current == version:
+        show('Already up to date.')
+        if not public:
+            return
+        confirm('Reinstall this version?')
+    elif not yes:
+        confirm('Update?' if current else 'Install?')
+    name = filename(version)
+    small = {}
+    for n in ('SHA256SUMS', 'release.json'):
+        buf = io.BytesIO()
+        fetch(entries[n], token, buf)
+        small[n] = buf.getvalue()
+    manifest = parse_json(small['release.json'])
+    match = re.fullmatch(rb'([a-f0-9]{64})  ' + re.escape(name.encode()) + rb'\n?', small['SHA256SUMS'])
+    require(match and manifest.get('version') == version and manifest.get('file') == name
+            and manifest.get('platform') == 'linux/amd64'
+            and manifest.get('size') == entries[name]['size']
+            and manifest.get('sha256') == match[1].decode(), 'Inconsistent release metadata.')
+    digest = manifest['sha256']
+    require(not pin or pin.lower() == digest, 'Trusted checksum mismatch.')
+    require(shutil.disk_usage(directory).free >= 4 * entries[name]['size'] + 32 * 1024 * 1024,
+            'Insufficient space for download.')
+    with (directory / name).open('x+b') as out:
+        actual = fetch(entries[name], token, out, True)
+    require(actual == digest, 'Release checksum mismatch.')
+    (directory / 'verified').write_text(version + ' ' + digest, encoding='ascii')
+    show('Verification    OK')
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def retrieve(directory, current, yes, public, pin):
+    # The installer never inherits a token, redirect URL or authenticated connection.
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:
+        result = 1
+        try:
+            for attempt in range(3):
+                try:
+                    token = ask('GitHub token (Enter to cancel):', secret=True)
+                    download(directory, token, current, yes, public, pin)
+                    result = 0
+                    break
+                except Unauthorized as e:
+                    show(str(e))
+                finally:
+                    token = None
+        except (KeyboardInterrupt, SystemExit) as e:
+            result = 130 if isinstance(e, KeyboardInterrupt) else 2
+        except Failure as e:
+            show(str(e))
+        except BaseException:
+            show('Cannot read the release or terminal. Check access and free space.')
+        finally:
+            os._exit(result)
+    try:
+        _, status = os.waitpid(pid, 0)
+    except KeyboardInterrupt:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
+        raise
+    code = os.waitstatus_to_exitcode(status)
+    if code:
+        raise SystemExit(code if code > 0 else 130)
+
+
+def inspect_package(package, version, digest, tree=None):
+    # Independently check all archived names and hashes before executing install.sh.
+    h = hashlib.sha256()
+    with package.open('rb') as stream:
+        for data in iter(lambda: stream.read(65536), b''):
+            h.update(data)
+    require(h.hexdigest() == digest, 'Package changed after download.')
+    prefix = 'tunnel-manager-' + version + '/'
+    hashes, listing, total = {}, {}, 0
+    needed = {'bin/tm', 'bin/tunnel-manager', 'install.sh', 'uninstall.sh',
+              'lib/common.sh', 'lib/load.sh', 'lib/github.py',
+              'systemd/tunnel-manager-apply.service.in'}
+    with tarfile.open(package, mode='r:gz') as tar:
+        for item in tar:
+            name = item.name[len(prefix):]
+            require(item.isfile() and item.name.startswith(prefix) and not item.issparse()
+                    and len(name) <= 200 and '..' not in name and name not in hashes
+                    and re.fullmatch(r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*', name)
+                    and 0 <= item.size <= MAX_PACKAGE and len(hashes) < 512,
+                    'Unsafe or duplicate archive entry.')
+            total += item.size
+            require(total <= MAX_CONTENT, 'Unpacked package too large.')
+            sha = hashlib.sha256()
+            with contextlib.ExitStack() as ctx:
+                stream = ctx.enter_context(tar.extractfile(item))
+                target = None
+                if tree:
+                    (tree / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    target = ctx.enter_context((tree / name).open('xb'))
+                if name in ('FILES.sha256', 'lib/common.sh'):
+                    require(item.size < 262144, 'Invalid file list or version source.')
+                    data = stream.read()
+                    if name == 'FILES.sha256':
+                        for line in data.decode('ascii').splitlines():
+                            value, path = line.split('  ', 1)
+                            require(path not in listing, 'Duplicate manifest entry.')
+                            listing[path] = value
+                    else:
+                        require(re.findall(rb'^TM_VERSION="([^"]+)"$', data, re.M) == [version.encode()],
+                                'Version in package does not match release.')
+                    stream.seek(0)
+                for data in iter(lambda: stream.read(65536), b''):
+                    sha.update(data)
+                    if target:
+                        target.write(data)
+            hashes[name] = sha.hexdigest()
+    require(hashes.pop('FILES.sha256', None) and needed.issubset(hashes) and hashes == listing,
+            'Package files do not match the manifest.')
+
+
+def run(cmd, env=SAFE_ENV, capture=False):
+    result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE if capture else None, check=False)
+    if result.returncode:
+        raise Failure('Operation failed. Check the messages above.')
+    return result.stdout.decode().strip() if capture else ''
+
+
+def ensure_prerequisites():
+    mapping = {'ip': 'iproute2', 'ss': 'iproute2', 'ping': 'iputils-ping', 'sysctl': 'procps',
+               'flock': 'util-linux', 'gzip': 'gzip', 'cmp': 'diffutils', 'tar': 'tar',
+               'sha256sum': 'coreutils', 'openssl': 'openssl'}
+    missing = {pkg for tool, pkg in mapping.items() if not shutil.which(tool)}
+    if not (shutil.which('iptables') or shutil.which('nft')):
+        missing.add('iptables')
+    if not missing:
+        return
+    raise Failure('Install the missing system packages first: ' + ', '.join(sorted(missing)))
+
+
+def check_location(path, directory=False):
+    require(path.is_absolute() and path.resolve() == path and not path.is_symlink()
+            and (not path.exists() or (path.is_dir() if directory else path.is_file())),
+            'Unexpected file or linked install path.')
+
+
+def get_current(prefix):
+    lib = prefix / 'lib/tunnel-manager'
+    tm = prefix / 'bin/tm'
+    for name in (prefix, lib, prefix / 'share/tunnel-manager'):
+        check_location(name, True)
+    targets = [tm, prefix / 'bin/tunnel-manager', lib / 'common.sh', lib / 'load.sh']
+    for path in targets:
+        check_location(path)
+    if not any(p.exists() for p in targets):
+        return None
+    require(all(p.is_file() for p in targets) and os.access(tm, os.X_OK)
+            and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022 for p in targets),
+            'Incomplete or untrusted installation. Check saved files before retrying.')
+    v = run([str(tm), '--dry-run', 'version'], capture=True)
+    semver(v)
+    return v
+
+
+def install_targets(prefix):
+    return (prefix / 'bin/tm', prefix / 'bin/tunnel-manager',
+            prefix / 'lib/tunnel-manager', prefix / 'share/tunnel-manager', UNIT)
+
+
+def clean_partial(prefix, pending):
+    require(pending.read_bytes() == b'initial-install-v1\n', 'Unrecognized installation record.')
+    for path in install_targets(prefix):
+        check_location(path, path in (prefix / 'lib/tunnel-manager', prefix / 'share/tunnel-manager'))
+    saved = None
+    for path in install_targets(prefix):
+        if path.exists():
+            if not saved:
+                saved = Path(tempfile.mkdtemp(dir=STATE, prefix='partial-'))
+                show('Interrupted installation saved in ' + str(saved))
+            dest = saved / path.relative_to('/')
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest))
+    if Path('/run/systemd/system').is_dir():
+        run(['systemctl', 'daemon-reload'])
+    pending.unlink()
+
+
+def install_first(tree, version, prefix, pending):
+    for path in install_targets(prefix):
+        require(not path.exists() and path.resolve() == path and not path.is_symlink(),
+                'Install destination already in use. Existing files kept.')
+    with pending.open('xb') as out:
+        out.write(b'initial-install-v1\n')
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        run(['/bin/bash', str(tree / 'install.sh'), '--prefix', str(prefix), '--skip-packages'])
+        require(get_current(prefix) == version, 'Installed version check failed.')
+        pending.unlink()
+    except BaseException:
+        show('Installation failed. Moving new files aside.')
+        clean_partial(prefix, pending)
+        raise
+    show('Installed successfully. Run: tm')
+
+
+def perform(prefix, public, yes, pin):
+    pending = STATE / 'initial-install.pending'
+    check_location(pending)
+    journal = STATE / 'rollback.journal'
+    require(not journal.is_symlink() and not (journal.exists() and journal.stat().st_size),
+            'Recovery pending. Check tm status and tm rollback before updating.')
+    if pending.exists():
+        require(public and prefix == Path('/usr/local'), 'Restart the public installer to recover.')
+        confirm('Move interrupted installation aside and retry?')
+        clean_partial(prefix, pending)
+    current = get_current(prefix)
+    require(public or current, 'No existing installation found.')
+    if public:
+        ensure_prerequisites()
+    with tempfile.TemporaryDirectory(prefix='tm-release-', dir=STATE) as temp:
+        directory = Path(temp)
+        retrieve(directory, current, yes, public, pin)
+        if not (directory / 'verified').is_file():
+            return
+        version, digest = (directory / 'verified').read_text('ascii').split()
+        semver(version)
+        package = directory / filename(version)
+        tree = directory / 'src'
+        inspect_package(package, version, digest, None if current else tree)
+        require(get_current(prefix) == current, 'Installed version changed. Try again.')
+        if current:
+            # The 1.0.0 local update path also validates this digest after copying.
+            tm = str(prefix / 'bin/tm')
+            conf = Path('/etc/tunnel-manager')
+            if (conf / 'host.conf').exists() or any(conf.glob('*/*.conf')):
+                name = 'pre-update-%s-%s.tar.gz' % (current, directory.name[11:])
+                run([tm, 'backup', 'create', '--output', str(STATE / 'backups' / name), '--yes'])
+            env = dict(SAFE_ENV, TM_UPDATE_ARCHIVE=str(package), TM_EXPECTED_VERSION=current)
+            run([tm, 'update', '--sha256', digest, '--yes'], env)
+            require(get_current(prefix) == version, 'Installed version check failed.')
+            show('Updated to ' + version)
+        else:
+            install_first(tree, version, prefix, pending)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Tunnel Manager GitHub release installer')
+    parser.add_argument('--update', metavar='PREFIX')
+    parser.add_argument('--yes', action='store_true')
+    parser.add_argument('--sha256', default='')
+    args = parser.parse_args()
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.environ.clear()
+    os.environ.update(SAFE_ENV)
+    require(sys.version_info >= (3, 9), 'Python 3.9 or newer required.')
+    require(os.geteuid() == 0, 'Run as root.')
+    require(sys.platform == 'linux' and platform.machine() in ('x86_64', 'amd64'),
+            'Requires Linux amd64.')
+    require(not args.sha256 or re.fullmatch('[a-fA-F0-9]{64}', args.sha256), 'Invalid SHA-256.')
+    prefix = Path(args.update or '/usr/local')
+    require(prefix.is_absolute() and prefix not in (Path('/'), Path('/etc')), 'Invalid prefix.')
+    show('Tunnel Manager')
+    show('GitHub update' if args.update else 'Installation')
+    show('')
+    check_location(STATE, True)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(STATE.stat().st_uid == 0 and not STATE.stat().st_mode & 0o022,
+            'Unsafe installer state directory.')
+    # The directory FD survives atomic file swaps. Process exit releases this lock.
+    lock = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure('Another installation is in progress.') from None
+        perform(prefix, not args.update, args.yes, args.sha256)
+    finally:
+        os.close(lock)
+
+
+if __name__ == '__main__':
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        main()
+    except KeyboardInterrupt:
+        show('Interrupted. Check installation status before retrying.')
+        sys.exit(130)
+    except Failure as error:
+        show(str(error))
+        sys.exit(1)
+    except Exception:
+        show('Cannot finish installation. Check system tools, permissions and free space.')
+        sys.exit(1)
+TM_RELEASE_PY
