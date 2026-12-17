@@ -1,12 +1,109 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Tunnel Manager installer. Generated from the private release client.
+# Standalone check used by get.sh and embedded in the public installer.
 set +x
 set -euo pipefail
-if [[ ! -x /usr/bin/python3 ]]; then
-  echo 'Install Python 3.9+ or use the local offline archive.' >&2
-  exit 1
-fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+tm_need_tool() {
+  if ! type -P "$1" >/dev/null; then
+    missing+=("$2")
+  fi
+}
+
+tm_check_system() {
+  missing=()
+  if [[ ! -x /usr/bin/python3 ]] ||
+     ! /usr/bin/python3 -I -B -S -c 'import sys,ssl,termios,fcntl,http.client,tarfile,hashlib,subprocess; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    missing+=(python3)
+  fi
+  tm_need_tool curl curl
+  if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    missing+=(ca-certificates)
+  fi
+  if ! type -P ip >/dev/null || ! type -P ss >/dev/null; then
+    missing+=(iproute2)
+  fi
+  tm_need_tool ping iputils-ping
+  tm_need_tool sysctl procps
+  tm_need_tool flock util-linux
+  tm_need_tool gzip gzip
+  tm_need_tool cmp diffutils
+  tm_need_tool tar tar
+  tm_need_tool sha256sum coreutils
+  tm_need_tool sed sed
+  tm_need_tool grep grep
+  tm_need_tool awk mawk
+  tm_need_tool openssl openssl
+  if ! type -P iptables >/dev/null && ! type -P nft >/dev/null; then
+    missing+=(iptables)
+  fi
+}
+
+tm_confirm_packages() {
+  local reply
+  printf '  Missing packages: %s\n' "$*" >&2
+  printf '  APT will refresh its package lists and resolve dependencies.\n' >&2
+  if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+    printf '  Open an interactive terminal to approve installation.\n' >&2
+    return 2
+  fi
+  printf '  Install missing packages? [y/N] ' >&3
+  IFS= read -r reply <&3 || reply=''
+  exec 3>&-
+  case "$reply" in
+    y|Y|[Yy][Ee][Ss]) return 0 ;;
+    *) printf '  Cancelled. No packages changed.\n' >&2; return 2 ;;
+  esac
+}
+
+tm_prepare_system() {
+  local -a missing=()
+  local ID=''
+  if (( EUID != 0 )); then
+    printf '  Run as root.\n' >&2
+    return 1
+  fi
+  if [[ "$OSTYPE" != linux* || "$HOSTTYPE" != x86_64 ]] || (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    printf '  Requires Linux x86-64 and Bash 4.4 or newer.\n' >&2
+    return 1
+  fi
+  tm_check_system
+  (( ${#missing[@]} )) || return 0
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+  fi
+  if [[ ( "$ID" != ubuntu && "$ID" != debian ) || ! -x /usr/bin/apt-get ]]; then
+    printf '  Install these packages manually: %s\n' "${missing[*]}" >&2
+    return 1
+  fi
+  tm_confirm_packages "${missing[@]}" || return $?
+  if ! /usr/bin/apt-get -o APT::Update::Error-Mode=any update </dev/null; then
+    printf '  Could not refresh APT. Check repository access and retry.\n' >&2
+    return 1
+  fi
+  if ! DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-remove --no-upgrade \
+      --no-install-recommends "${missing[@]}" </dev/null; then
+    printf '  Package installation failed. Check APT and retry.\n' >&2
+    return 1
+  fi
+  hash -r
+  tm_check_system
+  if (( ${#missing[@]} )); then
+    printf '  Still missing or incompatible: %s. Check package versions (Python 3.9+).\n' "${missing[*]}" >&2
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  -h|--help)
+    printf 'Usage: bash install.sh [--yes] [--sha256 HASH]\n'
+    printf 'Package installation always requires interactive approval.\n'
+    exit 0
+    ;;
+esac
+tm_prepare_system
 exec /usr/bin/python3 -I -B -S - "$@" <<'TM_RELEASE_PY'
 # SPDX-License-Identifier: MIT
 """Shared GitHub release client. Also embedded verbatim in the public installer."""
