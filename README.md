@@ -3,19 +3,23 @@
 Install or upgrade Tunnel Manager on Linux amd64. The application is a
 private GitHub release. This repository contains the bootstrap only.
 
-## Install
+## Official install command
 
-Use a root shell on a trusted machine. Check that Bash, curl, CA certificates,
+Use Bash as root on a trusted machine. Check that Bash, curl, CA certificates,
 Python 3.9+ at /usr/bin/python3, iproute2, iputils-ping, procps, util-linux,
 coreutils, gzip, tar, diffutils, openssl and iptables or nftables are present.
 This script does not install OS packages.
 
 ```bash
-(set -eu; f=$(mktemp); trap 'rm -f -- "$f"' EXIT; curl -fsS --proto '=https' --max-time 60 -o "$f" https://raw.githubusercontent.com/TheMeti2004/TunnelManager-Installer/main/install.sh; echo "2f8b0a32256c571b233147374ed0a230f2009877f531c6c0639e5868cb1e5758  $f" | sha256sum -c -; bash "$f")
+(s=$(curl -fsSL https://raw.githubusercontent.com/TheMeti2004/TunnelManager-Installer/main/install.sh) && bash -c "$s")
 ```
 
-The pinned command stops if main changes. Obtain a new trusted command
-when the installer is updated. Verify the script before running as root.
+This command runs the latest installer from `main` only after curl succeeds.
+It trusts the current contents of `main`. The installer verifies the SHA-256
+of the private release package. The command itself does not verify the installer.
+
+Installer SHA-256 for this revision (manual verification only)
+`2f8b0a32256c571b233147374ed0a230f2009877f531c6c0639e5868cb1e5758`
 
 Paste a fine-grained GitHub token at the hidden prompt. Grant only
 **Contents: Read-only** on **TheMeti2004/TunnelManager**. Enter cancels.
