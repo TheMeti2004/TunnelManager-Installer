@@ -25,14 +25,27 @@ You may see a second prompt for the remaining prerequisites.
   set -e
   (( EUID == 0 )) || { echo 'Run as root.'; exit 1; }
   [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) || { echo 'Requires Linux x86-64 and Bash 4.4+.'; exit 1; }
-  [[ ! -s /var/lib/tunnel-manager/rollback.journal && ! -L /var/lib/tunnel-manager/rollback.journal ]] || { echo 'Recovery pending. Check tm status.'; exit 1; }
+  [[ ! -s /var/lib/tunnel-manager/rollback.journal && ! -L /var/lib/tunnel-manager/rollback.journal &&
+     ! -e /var/lib/tunnel-manager/rollback.journal.pending && ! -L /var/lib/tunnel-manager/rollback.journal.pending ]] || { echo 'Recovery pending. Check tm status.'; exit 1; }
   need=()
   type -P curl >/dev/null || need+=(curl)
   [[ -s /etc/ssl/certs/ca-certificates.crt ]] || need+=(ca-certificates)
   if (( ${#need[@]} )); then
     [[ -r /etc/os-release ]] && . /etc/os-release
     [[ ${ID:-} == ubuntu || ${ID:-} == debian ]] && [[ -x /usr/bin/apt-get ]] || { echo 'Requires Ubuntu or Debian with APT.'; exit 1; }
-    read -r -p "Install ${need[*]} with APT? [y/N] " ok </dev/tty || { echo 'Interactive terminal required.'; exit 2; }
+    tm_apt_extra_input() {
+      local extra='' seen=1
+      [[ -t 3 ]] || return 1
+      while IFS= read -r -t 0.06 -n 4096 extra <&3; do seen=0; extra=''; done
+      [[ -z "$extra" ]] || seen=0
+      return "$seen"
+    }
+    printf '  Missing packages\n    %s\n' "${need[*]}" >&2
+    { exec 3<>/dev/tty; } 2>/dev/null || { echo 'Interactive terminal required.'; exit 2; }
+    while tm_apt_extra_input; do echo '  Earlier input ignored.' >&2; done
+    IFS= read -r -p "  Install with APT? [y/N] " ok <&3 || { echo 'Cancelled.'; exit 2; }
+    if tm_apt_extra_input; then echo '  Multiple lines received. Cancelled.' >&2; exit 2; fi
+    exec 3>&-
     [[ $ok =~ ^([Yy]|[Yy][Ee][Ss])$ ]] || { echo 'Cancelled.'; exit 2; }
     apt-get -o APT::Update::Error-Mode=any update
     apt-get install -y --no-remove --no-upgrade --no-install-recommends "${need[@]}"
@@ -87,7 +100,7 @@ against the SHA-256 checksum published on GitHub.
 **Installer SHA-256**
 
 ```text
-8d29a1a8db67764c196b40e3cf2a3989091562b6d273802029a7f852e63d313f
+367d8dd718060783b83454e45e869bbeb53ebdc6443bbe1f574055787d9a18e9
 ```
 
 </details>

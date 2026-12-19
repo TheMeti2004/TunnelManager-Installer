@@ -52,6 +52,19 @@ tm_list_packages() {
   printf '    %s\n' "$line" >&2
 }
 
+# This bootstrap runs before lib/common.sh or Python is available. Mirror
+# tm_setup_extra_input, including partial lines returned by a timed-out read.
+tm_apt_extra_input() {
+  local extra='' seen=1
+  [[ -t 3 ]] || return 1
+  while IFS= read -r -t 0.06 -n 4096 extra <&3; do
+    seen=0
+    extra=''
+  done
+  [[ -z "$extra" ]] || seen=0
+  return "$seen"
+}
+
 tm_confirm_packages() {
   local reply
   printf '  Missing packages\n' >&2
@@ -61,10 +74,16 @@ tm_confirm_packages() {
     printf '  Open an interactive terminal\n  to approve installation.\n' >&2
     return 2
   fi
+  while tm_apt_extra_input; do
+    printf '  Earlier input ignored.\n' >&2
+  done
   printf '  Install missing packages? [y/N] ' >&3
   if ! IFS= read -r reply <&3; then
     reply=''
     printf '\n' >&3
+  elif tm_apt_extra_input; then
+    reply=''
+    printf '  Multiple lines received.\n' >&2
   elif [[ ! -t 3 ]]; then
     printf '\n' >&3
   fi
@@ -86,7 +105,8 @@ tm_prepare_system() {
     printf '  Requires Linux x86-64 and Bash 4.4 or newer.\n' >&2
     return 1
   fi
-  if [[ -L /var/lib/tunnel-manager/rollback.journal || -s /var/lib/tunnel-manager/rollback.journal ]]; then
+  if [[ -L /var/lib/tunnel-manager/rollback.journal || -s /var/lib/tunnel-manager/rollback.journal ||
+        -e /var/lib/tunnel-manager/rollback.journal.pending || -L /var/lib/tunnel-manager/rollback.journal.pending ]]; then
     printf '  Recovery pending. Check tm status\n  and tm rollback before updating.\n' >&2
     return 1
   fi
@@ -166,6 +186,7 @@ import os
 import platform
 import re
 import resource
+import select
 import shutil
 import signal
 import ssl
@@ -192,6 +213,8 @@ SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
             'LC_ALL': 'C', 'HOME': '/root'}
 UNIT = Path('/etc/systemd/system/tunnel-manager-apply.service')
 STATE = Path('/var/lib/tunnel-manager')
+MENU_COLOR = False
+CONFIRM_YES = ('y', 'yes')
 
 
 class Failure(Exception):
@@ -211,13 +234,64 @@ def require(condition, message):
         raise Failure(message)
 
 
-def show(message):
-    columns = max(30, min(88, shutil.get_terminal_size((80, 24)).columns) - 4)
+def menu_output():
+    # Match tm_menu_color_on before clearing the environment. This process
+    # owns the menu session, including child progress and final diagnostics.
+    global MENU_COLOR
+    color = os.environ.get('TM_MENU_COLOR')
+    MENU_COLOR = color in ('1', 'yes', 'on') or (
+        color not in ('0', 'no', 'off') and not os.environ.get('NO_COLOR')
+        and (os.environ.get('TERM') or 'dumb') != 'dumb' and os.isatty(2))
+    try:
+        fd = os.open('/dev/tty', os.O_WRONLY | os.O_NOCTTY)
+        try:
+            # Keep the actual stdout fd on the tty so terminal size and
+            # isatty() also work when the caller redirected tm's stdout.
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+        finally:
+            if fd not in (1, 2):
+                os.close(fd)
+    except OSError:
+        raise Failure('Open an interactive terminal to continue.') from None
+
+
+def show(message, indent=2, *, dim=0):
+    columns = max(30, min(88, shutil.get_terminal_size((80, 24)).columns) - 2 - indent)
     for line in textwrap.wrap(message, width=columns, replace_whitespace=False) or ['']:
-        print('  ' + line, flush=True)
+        if MENU_COLOR and dim:
+            line = '\033[2m' + line[:dim] + '\033[0m' + line[dim:]
+        print(' ' * indent + line, flush=True)
 
 
-def ask(prompt, secret=False):
+def hint(message):
+    show(message, dim=len(message))
+
+
+def row(label, value):
+    if len(value) + 16 >= shutil.get_terminal_size((80, 24)).columns:
+        hint(label)
+        show(value, indent=4)
+    else:
+        show(f'{label:<12}  {value}', dim=12)
+
+
+def confirmation_extra_input(fd, mode):
+    # Canonical reads hide an unfinished second line. Expose queued bytes
+    # without flushing them, then use the same quiet period as tm_setup_extra_input.
+    probe = mode.copy()
+    probe[3] &= ~(termios.ICANON | termios.ECHO | termios.ECHONL)
+    probe[6] = mode[6].copy()
+    probe[6][termios.VMIN] = 1
+    probe[6][termios.VTIME] = 0
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, probe)
+        return bool(select.select([fd], [], [], 0.06)[0])
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
+
+
+def ask(prompt, secret=False, menu=False):
     # Never fall back to visible stdin. A shell here-document may be on fd 0.
     try:
         fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
@@ -230,6 +304,9 @@ def ask(prompt, secret=False):
                 hidden = mode.copy()
                 hidden[3] &= ~(termios.ECHO | termios.ECHONL)
                 termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+            else:
+                # Discard pasted answers and keystrokes queued during the request.
+                termios.tcflush(fd, termios.TCIFLUSH)
             os.write(fd, ('  ' + prompt + ' ').encode())
             value = os.read(fd, 4096)
         finally:
@@ -241,24 +318,30 @@ def ask(prompt, secret=False):
                 os.write(fd, b'\n')
             raise SystemExit(2)
         answer = value.decode('utf-8', 'replace').strip()
-        if answer.lower() in ('q', 'back') or (secret and not answer):
+        # Drain every answer, including Back/Cancel, before returning to the shell.
+        if not secret and (confirmation_extra_input(fd, mode) or b'\n' in value[:-1]):
+            show('Multiple lines received. Nothing confirmed.')
+            raise SystemExit(2)
+        if answer.lower() == 'q':
+            raise SystemExit(5 if menu else 2)
+        if answer.lower() == 'back' or (secret and not answer):
             raise SystemExit(2)
         return answer
     finally:
         os.close(fd)
 
 
-def confirm(prompt):
+def confirm(prompt, menu=False):
     if len(prompt) + 11 >= shutil.get_terminal_size((80, 24)).columns:
         show(prompt)
         prompt = 'Continue?'
     while True:
-        answer = ask(prompt + ' [y/N]').lower()
-        if answer in ('y', 'yes'):
+        answer = ask(prompt + ' [y/N]', menu=menu).lower()
+        if answer in CONFIRM_YES:
             return
         if answer in ('', 'n', 'no'):
             raise SystemExit(2)
-        show('Enter y or n.')
+        hint('Enter y or n.')
 
 
 def redirect(location):
@@ -409,13 +492,13 @@ def fetch(entry, token, out, progress=False):
     return digest
 
 
-def download(directory, token, current, yes, public, pin):
+def download(directory, token, current, yes, public, pin, menu=False):
     raw = io.BytesIO()
     show('Checking GitHub release...')
     request(BASE + 'latest', token, raw, 2 * 1024 * 1024)
     version, entries = assets(parse_json(raw.getvalue()))
-    show('Installed       ' + (current or 'None'))
-    show('Available       ' + version)
+    row('Installed', current or 'None')
+    row('Available', version)
     if current and semver(current) > semver(version):
         raise Failure('Installed version is newer. Downgrade blocked.')
     if current == version:
@@ -423,6 +506,13 @@ def download(directory, token, current, yes, public, pin):
         if not public:
             return
         confirm('Reinstall this version?')
+    elif menu:
+        row('Source', 'GitHub stable')
+        row('SHA-256', 'Check before install')
+        row('Backup', 'If settings exist')
+        row('Boot service', 'No restart')
+        hint('Enter or back returns. q cancels.')
+        confirm('Update?', menu=True)
     elif not yes:
         confirm('Update?' if current else 'Install?')
     name = filename(version)
@@ -457,30 +547,38 @@ def download(directory, token, current, yes, public, pin):
 
 
 def interrupt(signum, frame):
+    # Ctrl-C can reach both processes. The parent's follow-up SIGTERM must
+    # not interrupt the child's finally block while it restores terminal echo.
+    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     raise KeyboardInterrupt
 
 
-def retrieve(directory, current, yes, public, pin):
+def retrieve(directory, current, yes, public, pin, menu=False):
     # The installer never inherits a token, redirect URL or authenticated connection.
     sys.stdout.flush()
     pid = os.fork()
     if pid == 0:
         result = 1
         try:
+            hint('Private: ' + REPO)
+            hint('Token needs Contents: Read-only.')
+            hint('Enter or back returns. q cancels.' if menu else 'Press Enter to cancel.')
             for attempt in range(3):
                 try:
-                    token = ask('GitHub token (Enter to cancel):', secret=True)
-                    download(directory, token, current, yes, public, pin)
+                    token = ask('GitHub token (hidden):', secret=True, menu=menu)
+                    download(directory, token, current, yes, public, pin, menu=menu)
                     result = 0
                     break
                 except Unauthorized as e:
                     show(str(e))
                     if attempt < 2:
-                        show('Attempts left   %d' % (2 - attempt))
+                        hint('Attempts left   %d' % (2 - attempt))
                 finally:
                     token = None
-        except (KeyboardInterrupt, SystemExit) as e:
-            result = 130 if isinstance(e, KeyboardInterrupt) else 2
+        except KeyboardInterrupt:
+            result = 130
+        except SystemExit as e:
+            result = e.code if e.code in (2, 5) else 1
         except Failure as e:
             show(str(e))
         except BaseException:
@@ -672,11 +770,13 @@ def install_first(tree, version, prefix, pending):
     show('Run tm to open the menu.')
 
 
-def perform(prefix, public, yes, pin):
+def perform(prefix, public, yes, pin, menu=False, reviewed=None):
     pending = STATE / 'initial-install.pending'
     check_location(pending)
     journal = STATE / 'rollback.journal'
-    require(not journal.is_symlink() and not (journal.exists() and journal.stat().st_size),
+    checkpoint = STATE / 'rollback.journal.pending'
+    require(not checkpoint.is_symlink() and not checkpoint.exists() and not journal.is_symlink()
+            and (not journal.exists() or (journal.is_file() and journal.stat().st_size == 0)),
             'Recovery pending. Check tm status and tm rollback before updating.')
     recovering = False
     if pending.exists():
@@ -707,9 +807,9 @@ def perform(prefix, public, yes, pin):
         ensure_prerequisites()
     with tempfile.TemporaryDirectory(prefix='tm-release-', dir=STATE) as temp:
         directory = Path(temp)
-        retrieve(directory, current, yes, public, pin)
+        retrieve(directory, current, yes, public, pin, menu=menu)
         if not (directory / 'verified').is_file():
-            return
+            return False
         version, digest = (directory / 'verified').read_text('ascii').split()
         semver(version)
         package = directory / filename(version)
@@ -719,7 +819,10 @@ def perform(prefix, public, yes, pin):
             inspect_package(package, version, digest, None if current else tree)
         except (tarfile.TarError, EOFError, ValueError):
             raise Failure('Invalid release archive or file list.') from None
-        show('Verification    OK')
+        if menu:
+            row('Verification', 'OK')
+        else:
+            show('Verification    OK')
         if recovering:
             check_install_paths(prefix)
             require(partial == {p: p.lstat() for p in install_targets(prefix) if p.exists()},
@@ -729,29 +832,48 @@ def perform(prefix, public, yes, pin):
         if current:
             # The 1.0.0 local update path also validates this digest after copying.
             tm = str(prefix / 'bin/tm')
-            conf = Path('/etc/tunnel-manager')
-            if (conf / 'host.conf').exists() or any(conf.glob('*/*.conf')):
-                name = 'pre-update-%s-%s.tar.gz' % (current, directory.name[11:])
-                show('Backing up settings...')
-                run([tm, 'backup', 'create', '--output', str(STATE / 'backups' / name), '--yes'])
             env = dict(SAFE_ENV, TM_UPDATE_ARCHIVE=str(package), TM_EXPECTED_VERSION=current)
+            # Pre-release builds can have the same version but an older updater.
+            backend = prefix / 'lib/tunnel-manager/update.sh'
+            if (semver(current) >= (1, 0, 4) and backend.is_file() and not backend.is_symlink()
+                    and b'TM_BACKUP_UNDER_LOCK' in backend.read_bytes()):
+                env['TM_BACKUP_UNDER_LOCK'] = '1'
+                for key in ('TM_REVIEWED_SETTINGS', 'TM_REVIEWED_INSTALL'):
+                    value = (reviewed or {}).get(key, '')
+                    if re.fullmatch('[a-f0-9]{64}', value):
+                        env[key] = value
+            else:
+                conf = Path('/etc/tunnel-manager')
+                if (conf / 'host.conf').exists() or any(conf.glob('*/*.conf')):
+                    name = 'pre-update-%s-%s.tar.gz' % (current, directory.name[11:])
+                    show('Backing up settings...')
+                    run([tm, 'backup', 'create', '--output', str(STATE / 'backups' / name), '--yes'])
             show('Reinstalling...' if current == version else 'Updating...')
             run([tm, 'update', '--sha256', digest, '--yes'], env, compact=True)
             require(get_current(prefix) == version, 'Installed version check failed.')
-            show(('Reinstalled     ' if current == version else 'Updated to      ') + version)
+            if menu:
+                row('Updated to', version)
+            else:
+                show(('Reinstalled     ' if current == version else 'Updated to      ') + version)
         else:
             install_first(tree, version, prefix, pending)
+        return True
 
 
 def main():
     parser = argparse.ArgumentParser(description='Tunnel Manager GitHub release installer',
                                      allow_abbrev=False)
     parser.add_argument('--update', metavar='PREFIX')
+    parser.add_argument('--menu', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--yes', action='store_true')
     parser.add_argument('--sha256', default='')
     args = parser.parse_args()
+    require(not args.menu or args.update, '--menu requires --update.')
+    if args.menu:
+        menu_output()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    reviewed = {key: os.environ.get(key, '') for key in ('TM_REVIEWED_SETTINGS', 'TM_REVIEWED_INSTALL')}
     os.environ.clear()
     os.environ.update(SAFE_ENV)
     require(sys.version_info >= (3, 9), 'Python 3.9 or newer required.')
@@ -761,9 +883,10 @@ def main():
     require(not args.sha256 or re.fullmatch('[a-fA-F0-9]{64}', args.sha256), 'Invalid SHA-256.')
     prefix = Path(args.update or '/usr/local')
     require(prefix.is_absolute() and prefix not in (Path('/'), Path('/etc')), 'Invalid prefix.')
-    show('Tunnel Manager')
-    show('GitHub update' if args.update else 'Installation')
-    show('')
+    if not args.menu:
+        show('Tunnel Manager')
+        show('GitHub update' if args.update else 'Installation')
+        show('')
     check_location(STATE, True)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(STATE.stat().st_uid == 0 and not STATE.stat().st_mode & 0o022,
@@ -775,23 +898,26 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure('Another installation is in progress.') from None
-        perform(prefix, not args.update, args.yes, args.sha256)
+        try:
+            installed = perform(prefix, not args.update, args.yes, args.sha256, menu=args.menu, reviewed=reviewed)
+        except SystemExit as error:
+            if error.code == 2 and not args.menu:
+                show('Cancelled.')
+            raise
+        if args.menu and installed:
+            raise SystemExit(10)
     finally:
         os.close(lock)
 
 
 if __name__ == '__main__':
     try:
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
         main()
     except KeyboardInterrupt:
         show('Interrupted. Check installation status before retrying.')
         sys.exit(130)
-    except SystemExit as error:
-        if error.code == 2:
-            show('Cancelled.')
-        raise
     except Failure as error:
         show(str(error))
         sys.exit(1)
